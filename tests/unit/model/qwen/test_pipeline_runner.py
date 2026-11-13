@@ -77,7 +77,8 @@ def test_decode_boundary_preserves_fp32_values_not_representable_in_bf16():
     assert not torch.equal(values, values.bfloat16().float())
     payload = values.view(torch.uint8).numpy().tobytes()
     run.channel.receive = lambda *args, **kwargs: payload
-    result = run._input(1, "decode-step-0", "decode")
+    hidden = run._receive_hidden(1, "decode-step-0", "decode")
+    result = run._stage_input(1, hidden, prefill=False)
     assert result.dtype == torch.float32
     assert torch.equal(result, values.expand(16, -1))
 

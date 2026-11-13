@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Start PyPTO Serving with an OpenAI-compatible API, or run offline "
             "generation with --prompt."
         ),
+        epilog="Run a W5 Memory Service rank with pypto-serving w5-rank --help.",
     )
 
     # Model
@@ -1191,6 +1192,11 @@ def _validate_backend(backend: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "w5-rank":
+        from pypto_serving.cli.w5_rank import main as run_w5_rank
+
+        return run_w5_rank(argv[1:])
     args = build_parser().parse_args(argv)
     _warn_deprecated_serving_profile_env(args)
 

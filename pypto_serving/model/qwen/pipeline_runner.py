@@ -32,15 +32,12 @@ def require_finite(tensor: torch.Tensor, name: str) -> None:
         raise RuntimeError(f"pipeline {name} contains non-finite values")
 
 
-class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
-    def __init__(self, compiled, channel):
+class QwenStageRunner(L3DispatchMixin, ModelRunner):
+    def __init__(self, compiled, stage):
         super().__init__()
         self._init_l3_dispatch(stacked=False)
         self.compiled = compiled
-        self.channel = channel
-        self.pipeline = channel.config
-        self._step = 0
-        self._feedback_contract = None
+        self.pipeline = stage
         self._pages = 0
         model = compiled.model
         capacity, hidden = model.runtime.max_seq_len, model.config.hidden_size
@@ -88,34 +85,15 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
     def _free_kv_cache_tensor(self, tensor):
         self._shared_l3_worker().free_tensor(tensor)
 
-    def preflight(self, record):
-        stage_bytes = sum(value.numel() * value.element_size() for value in self.compiled.weights.values())
-        self.channel.model_ready()
-        self._event("stage_ready", layer_start=self.pipeline.layer_start, layer_end=self.pipeline.layer_end,
-                    full_model_layers=record.config.num_hidden_layers, layer_weight_bytes=stage_bytes,
-                    kv_pages=self._pages, owns_embedding=self.pipeline.is_first, owns_head=self.pipeline.is_last)
-
-    def _event(self, name, **values):
-        logger.info("[pipeline] %s", json.dumps({"event": name, "stage": self.pipeline.stage_index,
-                                                "step": self._step, **values}, sort_keys=True))
-
-    def _metadata(self, model, batch, *, prefill):
-        if len(batch.request_ids) != 1:
-            raise ValueError("Qwen pipeline currently accepts one request per stage")
-        tokens = batch.token_ids.reshape(-1)
+    def prepare_stage(self, model, tokens, seq_len, pages, *, prefill):
+        tokens = tokens.reshape(-1)
         count = int(tokens.numel())
-        seq_len = int(batch.seq_lens[0])
         if not 1 <= count <= model.runtime.max_seq_len or not count <= seq_len <= model.runtime.max_seq_len:
             raise ValueError("pipeline token count or sequence length exceeds runtime bounds")
         if torch.any(tokens < 0) or torch.any(tokens >= model.config.vocab_size):
             raise ValueError("pipeline input token is outside the checkpoint vocabulary")
-        if prefill:
-            if (batch.chunk_lens != [count] or batch.chunk_offsets != [0]
-                    or batch.chunk_starts != [seq_len - count]):
-                raise ValueError("pipeline prefill requires one contiguous prompt chunk")
-        elif count != 1:
+        if not prefill and count != 1:
             raise ValueError("pipeline decode requires exactly one token")
-        pages = batch.kv_allocations[0].page_ids if batch.kv_allocations else batch.block_ids[0]
         if len(pages) < math.ceil(seq_len / model.runtime.page_size) or len(pages) > self.buffers["blocks"].numel():
             raise ValueError("pipeline block table does not cover the sequence")
         if any(not 0 <= page < self._pages for page in pages):
@@ -131,13 +109,9 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
             buffers["slots"][index] = pages[position // model.runtime.page_size] * model.runtime.page_size + (
                 position % model.runtime.page_size
             )
-        phase = "prefill" if prefill else "decode"
-        frame = {"phase": phase, "step": self._step, "seq_len": seq_len, "tokens": tokens.tolist()}
-        contract = hashlib.sha256(json.dumps(frame, sort_keys=True).encode()).hexdigest()
-        return count, contract, phase
+        return count
 
-    def _input(self, count, contract, phase):
-        prefill = phase == "prefill"
+    def _stage_input(self, count, hidden, *, prefill):
         target = self.buffers["prefill_in"][:count] if prefill else self.buffers["decode_in"][:1]
         if self.pipeline.is_first:
             embedded = self.buffers["prefill_in"][:count]
@@ -146,9 +120,9 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
             if not prefill:
                 target.copy_(embedded)
         else:
-            payload = self.channel.receive(self.pipeline.stage_index - 1, kind=phase, contract=contract,
-                                           count=target.numel() * target.element_size())
-            target.copy_(torch.frombuffer(bytearray(payload), dtype=target.dtype).reshape(target.shape))
+            if hidden is None or hidden.shape != target.shape:
+                raise ValueError("incoming hidden state does not match the stage input shape")
+            target.copy_(hidden)
         if not prefill:
             self.buffers["decode_in"][1:].copy_(target.expand(self.compiled.batch_pad - 1, -1))
         return target if prefill else self.buffers["decode_in"]
@@ -156,10 +130,10 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
     def _weight_args(self, *names):
         return tuple(self.static["decode_" + name] for name in names)
 
-    def _forward(self, model, batch, *, prefill):
-        started = time.monotonic()
-        count, contract, phase = self._metadata(model, batch, prefill=prefill)
-        incoming = self._input(count, contract, phase)
+    def run_stage(self, model, count, hidden, *, prefill):
+        """Run one prepared range and return its active hidden rows and optional logits."""
+        incoming = self._stage_input(count, hidden, prefill=prefill)
+        phase = "prefill" if prefill else "decode"
         b, w = self.buffers, self.static
         cache = self._kv_caches[model.config.model_id]
         projections = self._weight_args("input_rms_weight", "wq", "wk", "wv", "q_norm_weight", "k_norm_weight")
@@ -172,25 +146,92 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
         else:
             args = (incoming, *projections, b["seq"], b["blocks"], b["slots"][:1], *rope,
                     cache.key_pages, cache.value_pages, *mlp, output)
-        local_started = time.monotonic()
+        started = time.monotonic()
         self._run_l3(self.compiled.programs[phase], *args)
-        local_s = time.monotonic() - local_started
+        local_s = time.monotonic() - started
         active = output if prefill else output[:1]
         require_finite(active, f"{phase} activation")
-        payload = active.view(torch.uint8).numpy().tobytes()
-        checksum = hashlib.sha256(payload).hexdigest()
         logits = None
         if self.pipeline.is_last:
             b["head_in"].copy_(active[-1:].expand(self.compiled.batch_pad, -1))
             self._run_l3(self.compiled.programs["head"], b["head_in"], w["final_norm"], w["lm_head"], b["logits"])
             logits = b["logits"][:, :model.config.vocab_size]
             require_finite(logits, "logits")
-        else:
+        return active, logits, local_s
+
+    def run_prefill(self, model, batch):
+        raise NotImplementedError("the stage requires prepared inputs")
+
+    def run_decode(self, model, batch):
+        raise NotImplementedError("the stage requires prepared inputs")
+
+    def close(self):
+        try:
+            if self._l3_worker is not None:
+                self.close_kv_cache()
+        finally:
+            try:
+                if self._l3_worker is not None:
+                    self._l3_worker.close()
+            finally:
+                self._reset_l3_dispatch()
+
+
+class QwenPipelineRunner(QwenStageRunner):
+    def __init__(self, compiled, channel):
+        super().__init__(compiled, channel.config)
+        self.channel = channel
+        self._step = 0
+        self._feedback_contract = None
+
+    def preflight(self, record):
+        stage_bytes = sum(value.numel() * value.element_size() for value in self.compiled.weights.values())
+        self.channel.model_ready()
+        self._event("stage_ready", layer_start=self.pipeline.layer_start, layer_end=self.pipeline.layer_end,
+                    full_model_layers=record.config.num_hidden_layers, layer_weight_bytes=stage_bytes,
+                    kv_pages=self._pages, owns_embedding=self.pipeline.is_first, owns_head=self.pipeline.is_last)
+
+    def _event(self, name, **values):
+        logger.info("[pipeline] %s", json.dumps({"event": name, "stage": self.pipeline.stage_index,
+                                                "step": self._step, **values}, sort_keys=True))
+
+    def _metadata(self, model, batch, *, prefill):
+        if len(batch.request_ids) != 1:
+            raise ValueError("Qwen pipeline currently accepts one request per stage")
+        tokens = batch.token_ids.reshape(-1)
+        seq_len = int(batch.seq_lens[0])
+        if prefill and (batch.chunk_lens != [tokens.numel()] or batch.chunk_offsets != [0]
+                        or batch.chunk_starts != [seq_len - tokens.numel()]):
+            raise ValueError("pipeline prefill requires one contiguous prompt chunk")
+        pages = batch.kv_allocations[0].page_ids if batch.kv_allocations else batch.block_ids[0]
+        count = self.prepare_stage(model, tokens, seq_len, pages, prefill=prefill)
+        phase = "prefill" if prefill else "decode"
+        frame = {"phase": phase, "step": self._step, "seq_len": seq_len, "tokens": tokens.tolist()}
+        contract = hashlib.sha256(json.dumps(frame, sort_keys=True).encode()).hexdigest()
+        return count, contract, phase
+
+    def _receive_hidden(self, count, contract, phase):
+        if self.pipeline.is_first:
+            return None
+        target = self.buffers["prefill_in"][:count] if phase == "prefill" else self.buffers["decode_in"][:1]
+        payload = self.channel.receive(self.pipeline.stage_index - 1, kind=phase, contract=contract,
+                                       count=target.numel() * target.element_size())
+        return torch.frombuffer(bytearray(payload), dtype=target.dtype).reshape(target.shape)
+
+    def _forward(self, model, batch, *, prefill):
+        started = time.monotonic()
+        count, contract, phase = self._metadata(model, batch, prefill=prefill)
+        hidden = self._receive_hidden(count, contract, phase)
+        active, logits, local_s = self.run_stage(model, count, hidden, prefill=prefill)
+        payload = active.view(torch.uint8).numpy().tobytes()
+        checksum = hashlib.sha256(payload).hexdigest()
+        if not self.pipeline.is_last:
             self.channel.send(payload, kind=phase, contract=contract, readers=(self.pipeline.stage_index + 1,))
+        seq_len = int(self.buffers["seq"][0])
         for allocation in batch.kv_allocations:
-            allocation.tokens_used = max(allocation.tokens_used, int(b["seq"][0]))
+            allocation.tokens_used = max(allocation.tokens_used, seq_len)
         self._feedback_contract = contract
-        self._event("forward_complete", phase=phase, sequence_length=int(b["seq"][0]),
+        self._event("forward_complete", phase=phase, sequence_length=seq_len,
                     dtype=str(active.dtype), bytes=len(payload), sha256=checksum,
                     local_kernel_s=local_s, elapsed_s=time.monotonic() - started)
         self._step += 1
@@ -217,14 +258,3 @@ class QwenPipelineRunner(L3DispatchMixin, ModelRunner):
         self._event("sampled_token", token_id=result)
         self._feedback_contract = None
         return result
-
-    def close(self):
-        try:
-            if self._l3_worker is not None:
-                self.close_kv_cache()
-        finally:
-            try:
-                if self._l3_worker is not None:
-                    self._l3_worker.close()
-            finally:
-                self._reset_l3_dispatch()

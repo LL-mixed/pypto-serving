@@ -17,7 +17,7 @@ from pathlib import Path
 
 import torch
 
-from pypto_serving.config.pipeline import PipelineConfig
+from pypto_serving.config.pipeline import PipelineConfig, PipelineStage
 from pypto_serving.config.types import RuntimeModel
 from pypto_serving.model.common.executor.utils import rope_tables, round_up
 from pypto_serving.model.qwen.npu_executor import (
@@ -40,26 +40,12 @@ class PipelineKernels:
     batch_pad: int
 
 
-class Qwen314BPipelineExecutor(Qwen314BPyptoExecutor):
-    """A local PyPTO worker plus the Memory Service pipeline channel."""
+class Qwen314BStageExecutor(Qwen314BPyptoExecutor):
+    """Compile and register one local range of the complete checkpoint."""
 
-    def __init__(self, *args, pipeline_config: str, pipeline_request: str, **kwargs):
+    def __init__(self, *args, stage: PipelineStage | PipelineConfig, **kwargs):
         super().__init__(*args, **kwargs)
-        self.pipeline_config = PipelineConfig.from_file(pipeline_config)
-        self.pipeline_request = pipeline_request
-        self.channel = PipelineChannel(self.pipeline_config)
-        self._initializing_runner = None
-
-    def register_model(self, model_id, record):
-        try:
-            return super().register_model(model_id, record)
-        except BaseException as exc:
-            self.channel.abort(str(exc))
-            if self._initializing_runner is not None:
-                self._initializing_runner.close()
-            raise
-        finally:
-            self._initializing_runner = None
+        self.stage = stage
 
     @property
     def supports_device_sampling(self) -> bool:
@@ -70,10 +56,14 @@ class Qwen314BPipelineExecutor(Qwen314BPyptoExecutor):
         return 0
 
     def _compile_model(self, model: RuntimeModel) -> PipelineKernels:
+        self._validate_stage_model(model)
+        return self._compile_stage(model)
+
+    def _validate_stage_model(self, model: RuntimeModel) -> None:
         if self._platform != "a2a3sim":
             raise ValueError("Qwen pipeline currently requires the a2a3sim platform")
         self._validate_supported_shape(model)
-        if model.extra.get("pipeline") != self.pipeline_config:
+        if model.extra.get("pipeline") != self.stage:
             raise ValueError("pipeline executor and checkpoint loader disagree on stage ownership")
         if len(self._device_ids) != 1 or model.runtime.max_batch_size != 1:
             raise ValueError("Qwen pipeline requires one local worker and one request")
@@ -81,17 +71,6 @@ class Qwen314BPipelineExecutor(Qwen314BPyptoExecutor):
             raise ValueError("Qwen pipeline requires an explicit --total-kv-pages budget")
         if model.config.num_hidden_layers != 40:
             raise ValueError("Qwen3-14B pipeline requires the complete 40-layer checkpoint")
-        directory = Path(model.extra["model_dir"])
-        identity = hashlib.sha256((directory / "config.json").read_bytes())
-        identity.update(json.dumps(model.extra["weight_map"], sort_keys=True).encode())
-        identity.update(json.dumps(asdict(model.runtime), sort_keys=True).encode())
-        identity.update(self.pipeline_request.encode())
-        self.channel.connect(identity.hexdigest())
-        try:
-            return self._compile_stage(model)
-        except BaseException as exc:
-            self.channel.abort(str(exc))
-            raise
 
     def _compile_stage(self, model: RuntimeModel) -> PipelineKernels:
         directory = _find_pypto_lib_qwen14b_dir()
@@ -108,10 +87,10 @@ class Qwen314BPipelineExecutor(Qwen314BPyptoExecutor):
         padded_vocab = round_up(model.config.vocab_size, 512)
         if padded_vocab != io.VOCAB:
             raise ValueError("checkpoint vocabulary does not match the Qwen3-14B kernels")
-        if self.pipeline_config.is_first:
+        if self.stage.is_first:
             programs["embed"] = self._compile_jit_fwd_callable("pipeline_embed", io.pipeline_embed_host)
             embedding = self._pad_weight(model.embed_tokens, padded_vocab)
-        if self.pipeline_config.is_last:
+        if self.stage.is_last:
             programs["head"] = self._compile_jit_fwd_callable("pipeline_head", io.pipeline_head_host)
             lm_head = self._pad_weight(model.lm_head, padded_vocab)
             final_norm = self._shared_tensor(model.final_norm_weight.reshape(1, -1).float().contiguous())
@@ -126,6 +105,44 @@ class Qwen314BPipelineExecutor(Qwen314BPyptoExecutor):
         result[:weight.shape[0]].copy_(weight)
         result[weight.shape[0]:].zero_()
         return result
+
+    def _create_runner(self, model_id: str, compiled: PipelineKernels):
+        from pypto_serving.model.qwen.pipeline_runner import QwenStageRunner
+
+        return QwenStageRunner(compiled, self.stage)
+
+
+class Qwen314BPipelineExecutor(Qwen314BStageExecutor):
+    """Offline pipeline with its own Memory Service channel and token feedback."""
+
+    def __init__(self, *args, pipeline_config: str, pipeline_request: str, **kwargs):
+        config = PipelineConfig.from_file(pipeline_config)
+        super().__init__(*args, stage=config, **kwargs)
+        self.pipeline_config = config
+        self.pipeline_request = pipeline_request
+        self.channel = PipelineChannel(config)
+        self._initializing_runner = None
+
+    def register_model(self, model_id, record):
+        try:
+            return super().register_model(model_id, record)
+        except BaseException as exc:
+            self.channel.abort(str(exc))
+            if self._initializing_runner is not None:
+                self._initializing_runner.close()
+            raise
+        finally:
+            self._initializing_runner = None
+
+    def _compile_model(self, model: RuntimeModel) -> PipelineKernels:
+        self._validate_stage_model(model)
+        directory = Path(model.extra["model_dir"])
+        identity = hashlib.sha256((directory / "config.json").read_bytes())
+        identity.update(json.dumps(model.extra["weight_map"], sort_keys=True).encode())
+        identity.update(json.dumps(asdict(model.runtime), sort_keys=True).encode())
+        identity.update(self.pipeline_request.encode())
+        self.channel.connect(identity.hexdigest())
+        return self._compile_stage(model)
 
     def _create_runner(self, model_id: str, compiled: PipelineKernels):
         from pypto_serving.model.qwen.pipeline_runner import QwenPipelineRunner

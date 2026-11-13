@@ -28,6 +28,19 @@ pypto-serving \
   --max-model-len 512
 ```
 
+## W5 Rank Mode
+
+```bash
+pypto-serving w5-rank --library /opt/ub_sim/libw5_pypto_rank.so
+```
+
+The W5 openEuler launcher supplies the rank identity, request, prompt token IDs,
+and worker configuration. Each rank uses the native library to publish hidden
+state, KV snapshots, and sampled tokens through the W5 Memory Service object
+protocol. The local compute worker loads the rank's Qwen3-14B layers from the
+checkpoint named in its configuration. Use `pypto-serving w5-rank --help` for the
+rank command's arguments.
+
 ## Model, Backend, and Device Arguments
 
 | Argument | Default | Description |

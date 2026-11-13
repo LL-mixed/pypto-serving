@@ -259,9 +259,9 @@ class HuggingFaceDirectoryLoader(SafetensorsDirectoryLoader):
         weight_map = _load_safetensors_weight_map(model_path)
         pipeline = request.loader_options.get("pipeline")
         if pipeline is not None:
-            from pypto_serving.config.pipeline import PipelineConfig
+            from pypto_serving.config.pipeline import PipelineConfig, PipelineStage
 
-            if not isinstance(pipeline, PipelineConfig) or pipeline.num_layers != config.num_hidden_layers:
+            if not isinstance(pipeline, (PipelineConfig, PipelineStage)) or pipeline.num_layers != config.num_hidden_layers:
                 raise ValueError("pipeline partition must cover the checkpoint's complete layer count")
         owns_embedding = pipeline is None or pipeline.is_first
         owns_head = pipeline is None or pipeline.is_last

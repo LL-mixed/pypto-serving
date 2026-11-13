@@ -34,6 +34,31 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 @dataclass(frozen=True)
+class PipelineStage:
+    """The layer range owned by one model worker."""
+
+    layer_start: int
+    layer_end: int
+    num_layers: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.layer_start < self.layer_end <= self.num_layers:
+            raise ValueError("invalid pipeline stage layer range")
+
+    @property
+    def local_layers(self) -> int:
+        return self.layer_end - self.layer_start
+
+    @property
+    def is_first(self) -> bool:
+        return self.layer_start == 0
+
+    @property
+    def is_last(self) -> bool:
+        return self.layer_end == self.num_layers
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """One local stage in a shared model pipeline; coordinates are zero-based."""
 
