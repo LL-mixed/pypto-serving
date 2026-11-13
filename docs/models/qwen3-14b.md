@@ -69,6 +69,77 @@ pypto-serving \
   --port 8899
 ```
 
+## Pipeline Simulation
+
+The experimental pipeline path runs one `pypto-serving` process and one local
+PyPTO worker per guest. Eight stages cover layers `[0,5)`, `[5,10)`, through
+`[35,40)` of the same complete Qwen3-14B checkpoint. Each stage loads only its
+own layer weights and KV cache. Stage 0 owns token embedding; stage 7 owns final
+normalization, the LM head, and sampling. The sampled token returns to every
+stage before the next decode step.
+
+Prefill activations cross stage boundaries as BF16, matching the existing
+prefill layers. Decode residuals cross as FP32 without additional rounding.
+The deployment supplies one Memory Service SDK library. Only descriptors and
+lifecycle metadata use rendezvous files; activations and token feedback use
+the SDK data plane.
+
+The CPU simulator requires PTO-ISA support for equal-byte tile reinterpretation
+and shared-counter `SYNCALL` with an explicit participant count. Versions whose
+software barrier is a compatibility no-op can read unfinished KV writes and
+must not be used for this path. Qwen attention uses an initialized counter for
+all AIC/AIV participants before cross-core reads.
+
+Create one JSON configuration per guest, changing `stage_index` from 0 to 7:
+
+```json
+{
+  "version": 1,
+  "session": "qwen-pp8-run-001",
+  "rendezvous": "/shared/pipeline-control",
+  "stage_index": 0,
+  "layer_ranges": [[0,5], [5,10], [10,15], [15,20], [20,25], [25,30], [30,35], [35,40]],
+  "num_layers": 40,
+  "sdk_library": "/opt/memory-service/lib/libmem_service_comm.so",
+  "window_bytes": 16777216,
+  "timeout_s": 14400
+}
+```
+
+Use a fresh session for each execution. All guests must see the same
+rendezvous directory, checkpoint, prompt, and generation settings. The stage
+configuration rejects gaps, overlaps and duplicate stage claims. A mismatched
+model/request contract or corrupted activation fails the run.
+
+First check all eight communication endpoints concurrently with a separate
+session reserved for that check:
+
+```bash
+python -m pypto_serving.serving.server.pipeline_channel \
+  --pipeline-config /path/to/communication-stage.json
+```
+
+Then start the same command on each guest with its inference stage file:
+
+```bash
+pypto-serving \
+  --model /path/to/Qwen3-14B \
+  --pipeline-config /path/to/inference-stage.json --pp 8 \
+  --platform a2a3sim --devices 0 --dp 1 --tp 1 --ep 1 \
+  --prompt 'Huawei is' --max-num-seqs 1 --max-model-len 128 \
+  --max-num-batched-tokens 128 --long-prefill-token-threshold 128 \
+  --total-kv-pages 8 --ring-heap 536870912 \
+  --ring-task-window 131072 --ring-dep-pool 131072 --show-startup-logs \
+  --generate-config '{"max_new_tokens":2,"min_tokens":2,"temperature":0}'
+```
+
+This path currently supports one offline greedy request. It does not expose
+HTTP pipeline serving or overlap different requests. Placement comparisons
+preserve eight five-layer stages: one, two, four and eight guests host eight,
+four, two and one serving processes each. Every serving process owns one local
+worker. Validate each placement's communication first. Simulator wall times
+describe the simulation run; they are not NPU performance measurements.
+
 ## Weight Staging
 
 The loader stages per-layer weights without keeping a second full model copy. Its host slabs use shared memory because upload reads them from a forked child. A checkpoint without QK norms is supported; the missing gamma weights default to ones. See [Weight Staging](../developer-guide/weight-staging.md) for the shared loading flow.

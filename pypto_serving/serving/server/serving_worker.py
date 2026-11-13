@@ -215,10 +215,12 @@ class WorkerProcess:
                 **self.config.executor_kwargs,
             )
 
+            pipeline = getattr(self.executor, "pipeline_config", None)
             loaded = ModelLoader().load(
                 model_id=self.config.model_id,
                 model_dir=self.config.model_dir,
                 runtime_config=self.config.runtime_config,
+                **({"pipeline": pipeline} if pipeline is not None else {}),
             )
 
             self.model_record = ModelRecord(
@@ -253,6 +255,10 @@ class WorkerProcess:
             from pypto_serving.model.deepseek_v41.npu_executor import DeepSeekV41PyptoExecutor
 
             return DeepSeekV41PyptoExecutor
+        if self.config.executor_cls == "PyptoQwen14BPipelineExecutor":
+            from pypto_serving.model.qwen.pipeline_executor import Qwen314BPipelineExecutor
+
+            return Qwen314BPipelineExecutor
         if self.config.executor_cls == "PyptoQwen14BExecutor":
             from pypto_serving.model.qwen.npu_executor import Qwen314BPyptoExecutor
 
@@ -1145,7 +1151,7 @@ class WorkerProcess:
                 if will_be_computed >= len(cached.prompt_token_ids):
                     logits = (
                         prefill_result.logits[i]
-                        if prefill_result.logits.dim() > 1
+                        if prefill_result.logits is not None and prefill_result.logits.dim() > 1
                         else prefill_result.logits
                     )
                     params = self._sampling_params(pr.request_id)
@@ -1490,7 +1496,24 @@ class WorkerProcess:
         allow_device_sampled: bool,
         allow_device_topk_sampling: bool,
     ) -> int:
-        """Return a sampled token from executor output, falling back to host sampling."""
+        """Sample once on the root controller and publish the result to peers."""
+        pipeline = getattr(getattr(self, "executor", None), "pipeline_config", None)
+        if pipeline is not None and not pipeline.is_last:
+            return self.executor.pipeline_feedback(None)
+        token = self._sample_local_result_row(
+            result, logits, params, request_id, row_idx, allow_device_sampled,
+            allow_device_topk_sampling,
+        )
+        if pipeline is not None:
+            return self.executor.pipeline_feedback(token)
+        return token
+
+    def _sample_local_result_row(
+        self, result, logits: torch.Tensor | None, params: SamplingParams,
+        request_id: str, row_idx: int, allow_device_sampled: bool,
+        allow_device_topk_sampling: bool,
+    ) -> int:
+        """Read a sampled ID or sample logits produced by this controller's ranks."""
         sampled = getattr(result, "sampled_token_ids", None)
         if allow_device_sampled and sampled is not None:
             flat = sampled.view(-1)

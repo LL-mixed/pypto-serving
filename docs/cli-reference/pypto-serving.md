@@ -60,9 +60,16 @@ Leave `PYPTO_PROG_BUILD_DIR` unset for reuse; setting it requests explicit build
 | `--data-parallel-size`, `--dp` | `1` | Data-parallel size. |
 | `--tensor-parallel-size`, `--tp` | `1` | Tensor-parallel group size. |
 | `--expert-parallel-size`, `--ep` | `1` | Expert-parallel size where supported by the model. |
+| `--pipeline-config PATH` | unset | Stage placement and Memory Service configuration for experimental offline Qwen3-14B simulation. |
+| `--pipeline-parallel-size`, `--pp` | Inferred | Stage count from `--pipeline-config`, otherwise `1`. Each stage owns one local device. |
 | `--data-parallel-routing` | `least_pending_tokens` | DP request routing policy. |
 
 Device count and the meaning of each parallel axis depend on the model's placement mode. Replica placement uses `dp * tp` devices; overlapped placement can reuse ranks across parallel axes. See [Parallelism and Scaling](../user-guide/parallel.md) and the model guide for supported topologies.
+
+The Qwen pipeline path requires a complete 40-layer checkpoint, one offline
+request, `--max-num-seqs 1`, `temperature=0`, an explicit `--total-kv-pages`, and
+local `--dp 1 --tp 1 --ep 1`. Prefix caching and asynchronous scheduling are
+disabled on this path. See [Qwen pipeline deployment](../models/qwen3-14b.md#pipeline-simulation).
 
 ## Runtime Capacity Arguments
 
@@ -70,6 +77,7 @@ Device count and the meaning of each parallel axis depend on the model's placeme
 | --- | --- | --- |
 | `--max-model-len` | `1024` | Maximum prompt plus generated token length. |
 | `--block-size` | `128` | KV cache block size. |
+| `--total-kv-pages` | Automatic | Positive fixed KV page budget, bypassing device memory queries. For DeepSeek V4, counts original-cache pages per rank; the other cache groups scale with this budget. |
 | `--npu-memory-utilization` | `0.90` | Fraction of NPU memory available to the server. |
 | `--max-num-seqs` | `16`; PD decode: `72` | Maximum concurrent requests and cache-planning capacity. PD prefill defaults to `16`; explicit values override the default. |
 | `--max-num-batched-tokens` | `4096` | Maximum scheduled tokens per iteration. |

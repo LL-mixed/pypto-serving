@@ -1,6 +1,8 @@
 # Parallelism and Scaling
 
-PyPTO Serving supports replica and overlapped placement. The model executor selects its supported mode and validates the requested topology. Single-device serving remains the default where the model supports it.
+PyPTO Serving supports replica and overlapped placement, plus an experimental
+Qwen3-14B pipeline simulation path. The executor validates the requested
+topology. Single-device serving remains the default.
 
 ## Replica Placement
 
@@ -40,3 +42,12 @@ Repeat `--prompt` to schedule multiple prompts. In replica placement, `--devices
 ## Overlapped Placement
 
 In overlapped placement, parallel axes can share physical ranks within one model worker group. The required device count and supported `--dp`, `--ep`, and `--tp` values are model-specific. For example, DeepSeek V4 MTP reuses eight ranks for attention DP and MoE EP. See its [model guide](../models/deepseek-v4/mtp.md#8-device-dpep-serving) for the complete command and constraints.
+
+## Pipeline Placement
+
+Qwen3-14B pipeline simulation splits the model's consecutive layers across
+separate `pypto-serving` processes. Each process owns one local device and its
+stage's weights and KV state. `--pp 8` describes eight stages globally;
+`--devices 0` names the single local worker on each guest. It does not create
+eight independent replicas. See [Qwen pipeline deployment](../models/qwen3-14b.md#pipeline-simulation)
+for the configuration, communication check and current limitations.

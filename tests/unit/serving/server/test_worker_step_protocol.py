@@ -12,6 +12,7 @@ import signal
 import threading
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -46,6 +47,25 @@ from pypto_serving.config.types import DecodeResult
 from pypto_serving.serving.server.serving_worker import WorkerProcess
 
 from ..device_sampling_fakes import _FixedSampler, _ImmediateEosExecutor, _model
+
+
+@pytest.mark.parametrize("is_last", [False, True])
+def test_pipeline_samples_only_on_tail_and_returns_feedback_to_every_stage(is_last):
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(pipeline_config=SimpleNamespace(is_last=is_last),
+                                      pipeline_feedback=Mock(return_value=91))
+    worker._sample_local_result_row = Mock(return_value=91)
+    params = SimpleNamespace(temperature=0)
+    result = object()
+    token = worker._sample_result_row(result, None, params, "local-request", 0, False, False)
+    assert token == 91
+    worker.executor.pipeline_feedback.assert_called_once_with(91 if is_last else None)
+    if is_last:
+        worker._sample_local_result_row.assert_called_once_with(
+            result, None, params, "local-request", 0, False, False,
+        )
+    else:
+        worker._sample_local_result_row.assert_not_called()
 
 
 def test_step_command_preserves_grouped_cache_metadata_on_preempted_restart():

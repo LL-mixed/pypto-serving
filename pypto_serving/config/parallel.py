@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 
 _SUPPORTED_ROUTING_POLICIES = {"least_pending_tokens"}
-_SUPPORTED_PLACEMENT_MODES = {"replica", "overlapped"}
+_SUPPORTED_PLACEMENT_MODES = {"replica", "overlapped", "pipeline"}
 
 
 @dataclass(frozen=True)
@@ -49,8 +49,8 @@ class ParallelConfig:
             raise ValueError("expert_parallel_size must be >= 1")
         if self.pipeline_parallel_size < 1:
             raise ValueError("pipeline_parallel_size must be >= 1")
-        if self.pipeline_parallel_size != 1:
-            raise ValueError("pipeline_parallel_size > 1 is not supported yet")
+        if self.pipeline_parallel_size != 1 and self.placement_mode != "pipeline":
+            raise ValueError("pipeline_parallel_size > 1 requires pipeline placement")
         if self.placement_mode not in _SUPPORTED_PLACEMENT_MODES:
             supported = ", ".join(sorted(_SUPPORTED_PLACEMENT_MODES))
             raise ValueError(
@@ -60,6 +60,12 @@ class ParallelConfig:
             self.enable_expert_parallel or self.expert_parallel_size != 1
         ):
             raise ValueError("expert parallel requires overlapped placement")
+        if self.placement_mode == "pipeline" and (
+            self.data_parallel_size != 1 or self.tensor_parallel_size != 1
+            or self.expert_parallel_size != 1 or self.enable_expert_parallel
+            or len(devices) != 1
+        ):
+            raise ValueError("pipeline placement requires DP=TP=EP=1 and one local device per stage")
         if self.placement_mode == "overlapped":
             if self.enable_expert_parallel != (self.expert_parallel_size > 1):
                 raise ValueError(

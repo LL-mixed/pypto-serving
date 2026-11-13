@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from dataclasses import replace
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -388,7 +389,11 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
             qwen_staging_policy,
         )
 
-        num_layers = int(model.config.num_hidden_layers)
+        pipeline = model.extra.get("pipeline")
+        layer_ids = tuple(range(model.config.num_hidden_layers)) if pipeline is None else tuple(
+            range(pipeline.layer_start, pipeline.layer_end)
+        )
+        num_layers = len(layer_ids)
         store = cls._weight_store(model, QwenWeightStore)
         head_dim = int(model.config.head_dim)
 
@@ -406,7 +411,8 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
             return store.load_many(names)
 
         # Layer 0 packed on its own sizes the slabs; the shapes are uniform across a transformer.
-        template = pack_layer(QWEN_LAYER_RULES, read(0), context(0), policy=qwen_policy())
+        first_layer = layer_ids[0]
+        template = pack_layer(QWEN_LAYER_RULES, read(first_layer), context(first_layer), policy=qwen_policy())
 
         def pack_into(layer_id: int, destinations: dict[str, torch.Tensor]) -> None:
             pack_layer(
@@ -418,11 +424,11 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
             )
 
         return stack_layers(
-            qwen_stack_groups(num_layers),
+            tuple(replace(group, layer_ids=layer_ids) for group in qwen_stack_groups(num_layers)),
             template,
-            layer_ids=range(num_layers),
+            layer_ids=layer_ids,
             pack_into=pack_into,
-            template_layer_id=0,
+            template_layer_id=first_layer,
             stack_axis=0,
             allocate=lambda shape, dtype: torch.empty(shape, dtype=dtype).share_memory_(),
             policy=qwen_staging_policy(num_layers, cls._staging_worker_count(num_layers)),

@@ -205,6 +205,34 @@ def test_a_reordered_layer_changes_the_slabs(fingerprint_tensors):
     assert fingerprint_tensors(_spec_stage(raw)) != fingerprint_tensors(_spec_stage(swapped))
 
 
+def test_pipeline_stage_reads_original_layer_ids_and_packs_only_local_slabs(monkeypatch):
+    from types import SimpleNamespace
+    from pypto_serving.config.pipeline import PipelineConfig
+    from pypto_serving.model.qwen.npu_executor import Qwen314BPyptoExecutor
+
+    raw = _raw_layers()
+    reads = []
+
+    class Store(dict):
+        def load_many(self, names):
+            reads.extend(names)
+            return {name: self[name] for name in names}
+
+    monkeypatch.setattr(Qwen314BPyptoExecutor, "_weight_store", lambda *args: Store(raw))
+    stage = PipelineConfig(session="unit", rendezvous="/unused", stage_index=1,
+                           layer_ranges=((0, 1), (1, 3)), num_layers=3, sdk_library="/unused")
+    model = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=3, head_dim=_HEAD_DIM),
+                            extra={"pipeline": stage})
+    result = Qwen314BPyptoExecutor._stage_stacked_decode_weights(model)
+    reference = _legacy_stage(raw)
+    for name, tensor in result.items():
+        rows = reference[name].shape[0] // 3
+        assert torch.equal(tensor, reference[name][rows:])
+        assert tensor.is_shared()
+    assert reads and all(not name.startswith("model.layers.0.") for name in reads)
+    assert {int(name.split(".")[2]) for name in reads} == {1, 2}
+
+
 class TestQwenGlobals:
     """Embedding, LM head and final norm — where the padding rules differ."""
 

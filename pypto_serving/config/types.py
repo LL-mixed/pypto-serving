@@ -393,7 +393,7 @@ class PrefillResult:
     """Outputs from prompt prefill."""
 
     last_hidden: torch.Tensor | None
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     sampled_token_ids: torch.Tensor | None = None
     sampling_candidates: SamplingCandidates | None = None
     next_hidden_states: torch.Tensor | None = None

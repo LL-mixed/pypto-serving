@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-
 import pytest
 
 import pypto_serving.cli.main as cli
@@ -34,6 +33,21 @@ def test_request_capacity_defaults_reach_scheduler_and_cache(tmp_path, role, spe
     config = cli.build_serving_engine_config(_parse_cli_args(argv))
     assert config.max_num_running_reqs == expected
     assert config.runtime_config.max_batch_size == expected
+
+
+@pytest.mark.parametrize("pages", [None, 8])
+def test_fixed_kv_page_budget_reaches_runtime_config(tmp_path, pages):
+    arguments = ["--model", str(tmp_path)]
+    if pages is not None:
+        arguments.extend(["--total-kv-pages", str(pages)])
+    config = cli.build_serving_engine_config(_parse_cli_args(arguments))
+    assert config.runtime_config.total_kv_pages == pages
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "2.5"])
+def test_fixed_kv_page_budget_rejects_invalid_values(value):
+    with pytest.raises(SystemExit):
+        _parse_cli_args(["--model", "model", "--total-kv-pages", value])
 
 
 def test_cli_keeps_generic_model_chunk_sizes_unrestricted():

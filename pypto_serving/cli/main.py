@@ -50,6 +50,13 @@ _VALID_BACKENDS = {"npu"}
 _LEGACY_SERVING_PROFILE_ENV = ("SA_PROFILE_OUTPUT", "SA_PROFILE_LEVEL")
 
 
+def _parse_positive_int(value: str) -> int:
+    result = int(value)
+    if result <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pypto-serving",
@@ -66,6 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
     # Backend and device
     parser.add_argument("--backend", default="npu", choices=sorted(_VALID_BACKENDS), help="Inference backend (default: npu).")
     parser.add_argument("--platform", default="a2a3", help="NPU platform (default: a2a3).")
+    parser.add_argument("--pipeline-config", default=None,
+                        help="Local stage configuration for an offline Qwen3-14B pipeline.")
+    parser.add_argument("--pipeline-parallel-size", "--pp", type=_parse_positive_int, default=None,
+                        help="Number of pipeline stages; inferred from --pipeline-config when omitted.")
     parser.add_argument("--device", type=int, default=0, help="NPU device ID (default: 0).")
     parser.add_argument(
         "--devices",
@@ -114,6 +125,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="DDR cache storage/transfer backend (default: simpler).")
     parser.add_argument("--max-model-len", type=int, default=1024, help="Maximum sequence length (prompt + generated; default: 1024).")
     parser.add_argument("--block-size", type=int, default=128, help="KV cache block size (default: 128).")
+    parser.add_argument(
+        "--total-kv-pages",
+        type=_parse_positive_int,
+        default=None,
+        help="Fixed KV page budget instead of querying device memory. "
+        "For DeepSeek V4, sets the original-cache pages per rank; other cache groups scale with it. "
+        "Required on CPU simulator backends that cannot report NPU memory.",
+    )
     parser.add_argument(
         "--npu-memory-utilization",
         type=float,
@@ -316,6 +335,34 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         variant=model_variant,
     )
     num_speculative_tokens = _resolve_num_speculative_tokens(args)
+    pipeline_file = getattr(args, "pipeline_config", None)
+    pipeline_size = getattr(args, "pipeline_parallel_size", None) or 1
+    if pipeline_file is not None:
+        from dataclasses import asdict
+        from pypto_serving.config.pipeline import PipelineConfig
+
+        pipeline = PipelineConfig.from_file(pipeline_file)
+        generation = _build_generate_config(args.generate_config)
+        if (model_family != "qwen" or args.backend != "npu"
+                or args.platform != "a2a3sim" or args.max_num_seqs != 1
+                or not args.prompt or len(args.prompt) != 1 or generation.temperature != 0
+                or args.total_kv_pages is None or num_speculative_tokens):
+            raise ValueError("--pipeline-config requires offline Qwen3-14B simulation, one request, "
+                             "temperature=0, and --total-kv-pages")
+        if pipeline.num_layers != model_config_data.get("num_hidden_layers") or pipeline.num_layers != 40:
+            raise ValueError("pipeline must preserve the complete 40-layer Qwen3-14B checkpoint")
+        if args.pipeline_parallel_size is not None and args.pipeline_parallel_size != pipeline.size:
+            raise ValueError("--pp does not match the stage count in --pipeline-config")
+        pipeline_size = pipeline.size
+        executor_kwargs["pipeline_config"] = str(Path(pipeline_file).resolve())
+        executor_kwargs["pipeline_request"] = json.dumps(
+            {"prompt": args.prompt, "generation": asdict(generation),
+             "max_num_batched_tokens": args.max_num_batched_tokens,
+             "chunk_size": args.long_prefill_token_threshold,
+             "chunked_prefill": args.enable_chunked_prefill}, sort_keys=True,
+        )
+    elif pipeline_size != 1:
+        raise ValueError("--pp greater than one requires --pipeline-config")
     if model_family == "deepseek_v4":
         executor_kwargs["compile_kernels"] = True
         executor_kwargs["num_speculative_tokens"] = num_speculative_tokens
@@ -337,10 +384,12 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         data_parallel_size=1 if dspark_variant else args.data_parallel_size,
         tensor_parallel_size=1 if dspark_variant else args.tensor_parallel_size,
         expert_parallel_size=args.expert_parallel_size,
+        pipeline_parallel_size=pipeline_size,
         enable_expert_parallel=args.expert_parallel_size > 1,
         devices=devices,
         data_parallel_routing=args.data_parallel_routing,
-        placement_mode="overlapped" if model_family in ("deepseek_v4", "glm53") else "replica",
+        placement_mode=("pipeline" if pipeline_file else
+                        "overlapped" if model_family in ("deepseek_v4", "glm53") else "replica"),
     )
     _validate_model_topology(
         model_family,
@@ -354,6 +403,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
     # DSpark rebuilds its private drafter context from a prefilled suffix.
     # Arbitrary-depth MTP still lacks a grouped prefix-cache contract.
     enable_prefix_cache = args.enable_prefix_caching
+    if pipeline_file is not None:
+        enable_prefix_cache = False
     if model_family == "deepseek_v4" and (
         num_speculative_tokens > 1 and model_variant != "dspark"
     ):
@@ -365,7 +416,8 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         device_id=first_group[0],
         device_ids=worker_device_ids,
         parallel_config=parallel_config,
-        executor_cls=_executor_cls_for_model_family(model_family, variant=model_variant),
+        executor_cls=("PyptoQwen14BPipelineExecutor" if pipeline_file else
+                      _executor_cls_for_model_family(model_family, variant=model_variant)),
         executor_kwargs=executor_kwargs,
         runtime_config=_build_runtime_config(
             args,
@@ -378,7 +430,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         long_prefill_token_threshold=args.long_prefill_token_threshold,
         enable_prefix_cache=enable_prefix_cache,
         enable_chunk_prefill=args.enable_chunked_prefill,
-        async_scheduling=args.async_scheduling,
+        async_scheduling=False if pipeline_file else args.async_scheduling,
     )
 
 
@@ -567,6 +619,7 @@ def _build_runtime_config(
         device="cpu",
         kv_dtype=kv_dtype,
         weight_dtype=args.dtype,
+        total_kv_pages=getattr(args, "total_kv_pages", None),
         npu_memory_utilization=args.npu_memory_utilization,
         kv_offload_bytes=args.kv_offload_bytes,
         kv_offload_backend=args.kv_offload_backend,

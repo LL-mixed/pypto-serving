@@ -257,18 +257,24 @@ class HuggingFaceDirectoryLoader(SafetensorsDirectoryLoader):
         runtime = request.runtime_config or RuntimeConfig(max_seq_len=config.max_position_embeddings)
         layer_specs = _build_layer_specs(config)
         weight_map = _load_safetensors_weight_map(model_path)
-        # Metadata plus the globals only. `embed_tokens` has to stay resident because
-        # `Executor.lookup_embeddings` reads it at request time; the other two are one tensor
-        # each. Every per-layer tensor is read later, while it is staged.
+        pipeline = request.loader_options.get("pipeline")
+        if pipeline is not None:
+            from pypto_serving.config.pipeline import PipelineConfig
+
+            if not isinstance(pipeline, PipelineConfig) or pipeline.num_layers != config.num_hidden_layers:
+                raise ValueError("pipeline partition must cover the checkpoint's complete layer count")
+        owns_embedding = pipeline is None or pipeline.is_first
+        owns_head = pipeline is None or pipeline.is_last
+        tied_head = "lm_head.weight" not in weight_map
+        global_names = []
+        if owns_embedding or (owns_head and tied_head):
+            global_names.append("model.embed_tokens.weight")
+        if owns_head:
+            global_names.extend(("model.norm.weight", "model.final_layernorm.weight", "lm_head.weight"))
         state_dict = _load_safetensors_subset(
             model_path,
             weight_map,
-            (
-                "model.embed_tokens.weight",
-                "model.norm.weight",
-                "model.final_layernorm.weight",
-                "lm_head.weight",
-            ),
+            tuple(global_names),
         )
 
         if config.architecture.lower() not in {"qwen2forcausallm", "qwen3forcausallm", "qwen2model", "qwen3model"}:
@@ -277,16 +283,19 @@ class HuggingFaceDirectoryLoader(SafetensorsDirectoryLoader):
                 "Current Hugging Face adapter supports Qwen2/Qwen3-style decoder-only models."
             )
 
-        embed_tokens = _cast_weight(_require_tensor(state_dict, "model.embed_tokens.weight"), runtime)
-        final_norm = _optional_tensor(state_dict, ["model.norm.weight", "model.final_layernorm.weight"])
-        if final_norm is None:
-            final_norm = _require_tensor(state_dict, "model.norm.weight")
-        final_norm_weight = _cast_weight(final_norm, runtime)
-        lm_head = _optional_tensor(state_dict, ["lm_head.weight"])
-        if lm_head is None:
-            lm_head = embed_tokens
-        else:
-            lm_head = _cast_weight(lm_head, runtime)
+        embed_tokens = torch.empty(0, dtype=_torch_dtype_from_name(runtime.weight_dtype))
+        final_norm_weight = torch.empty_like(embed_tokens)
+        lm_head = torch.empty_like(embed_tokens)
+        if owns_embedding:
+            embed_tokens = _cast_weight(_require_tensor(state_dict, "model.embed_tokens.weight"), runtime)
+        if owns_head:
+            final_norm = _optional_tensor(state_dict, ["model.norm.weight", "model.final_layernorm.weight"])
+            if final_norm is None:
+                final_norm = _require_tensor(state_dict, "model.norm.weight")
+            final_norm_weight = _cast_weight(final_norm, runtime)
+            lm_head = _cast_weight(_require_tensor(
+                state_dict, "model.embed_tokens.weight" if tied_head else "lm_head.weight",
+            ), runtime)
 
         runtime_model = RuntimeModel(
             config=config,
@@ -297,7 +306,8 @@ class HuggingFaceDirectoryLoader(SafetensorsDirectoryLoader):
             # `layers` is left at its default: the executor stages each layer as it reads it,
             # through the metadata below. Populating it eagerly cost a second copy of the model
             # at the staging peak.
-            extra={"model_dir": str(model_path), "weight_map": weight_map},
+            extra={"model_dir": str(model_path), "weight_map": weight_map,
+                   **({"pipeline": pipeline} if pipeline is not None else {})},
         )
 
         return LoadedModel(
