@@ -1,0 +1,418 @@
+diff --git a/docs/models/qwen3_14b/index.md b/docs/models/qwen3_14b/index.md
+index 51408245..acbe44f6 100644
+--- a/docs/models/qwen3_14b/index.md
++++ b/docs/models/qwen3_14b/index.md
+@@ -153,0 +154,16 @@ produces the next token without a host round trip.
++The pipeline-serving executor also consumes
++[prefill_pipeline.py](../../../models/qwen3_14b/prefill_pipeline.py),
++[decode_pipeline.py](../../../models/qwen3_14b/decode_pipeline.py), and
++[pipeline_io.py](../../../models/qwen3_14b/pipeline_io.py). These entries compose
++the existing layer operators over the supplied local weight rows. Prefill
++returns every active token's BF16 activation; decode returns FP32 residuals so
++separating two stages does not introduce a BF16 chunk boundary. Embedding and
++the final head are separate endpoint kernels. Cross-node transport and token
++sampling remain owned by pypto-serving.
++
++Native attention uses a zero-initialized shared-counter barrier with an explicit
++AIC/AIV participant count. CPU execution requires a PTO-ISA implementation of
++software `SYNCALL`; the older compatibility no-op permits reads before KV or
++attention intermediate writes complete. The simulator also needs equal-byte
++integer-to-floating-point tile views for generated scratch storage.
++
+diff --git a/models/qwen3_14b/decode_pipeline.py b/models/qwen3_14b/decode_pipeline.py
+new file mode 100644
+index 00000000..9a95ed43
+--- /dev/null
++++ b/models/qwen3_14b/decode_pipeline.py
+@@ -0,0 +1,109 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Local decode layers with lossless FP32 pipeline boundaries for serving."""
++
++import pypto.language as pl
++
++from config import QWEN3_14B_DIMS as D
++from decode_fwd import (
++    BATCH_PAD, HIDDEN, HEAD_DIM, KV_HIDDEN, INTERMEDIATE, RMSNORM_K_CHUNK, XG_BLOCKS,
++    PA_TRANSFER_ROWS, PA_STACK_TOKENS, PA_FFTS_WORKSPACE_ELEMENTS, _decode_layer,
++)
++
++
++@pl.jit(auto_scope=False)
++def decode_pipeline(
++    hidden: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
++    input_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    wq: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    wk: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    wv: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    q_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    k_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    seq_lens: pl.Tensor[[D.batch], pl.INT32],
++    blocks: pl.Tensor[[D.block_table_flat], pl.INT32],
++    slots: pl.Tensor[[D.batch], pl.INT32],
++    rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    k_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    v_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    wo: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    w_gate: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_up: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_down: pl.Tensor[[D.layer_inter_rows, HIDDEN], pl.BF16],
++    post_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    out: pl.Out[pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32]],
++) -> pl.Tensor:
++    layers = pl.tensor.dim(input_norm, 0)
++    batch = pl.cast(pl.tensor.dim(seq_lens, 0), pl.INT32)
++    score = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
++    probability = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
++    pv = pl.create_tensor([PA_TRANSFER_ROWS, HEAD_DIM], dtype=pl.FP32)
++    ffts = pl.create_tensor([PA_FFTS_WORKSPACE_ELEMENTS], dtype=pl.INT64)
++    scratch_ready = pl.array.create(1, pl.TASK_ID)
++    prev_out = pl.array.create(1, pl.TASK_ID)
++    prev_out[0] = pl.system.task_dummy(deps=[])
++    prev_normed = pl.array.create(1, pl.TASK_ID)
++    cur = hidden
++    normed = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.BF16)
++    with pl.manual_scope():
++        with pl.spmd(XG_BLOCKS, name_hint="pipeline_input_gamma", deps=[prev_out[0]]) as gamma_tid:
++            base = pl.tile.get_block_idx() * (HIDDEN // XG_BLOCKS)
++            for kb in pl.pipeline(HIDDEN // RMSNORM_K_CHUNK // XG_BLOCKS, stage=2):
++                k0 = base + kb * RMSNORM_K_CHUNK
++                gamma = input_norm[0:1, k0:k0 + RMSNORM_K_CHUNK]
++                product = pl.col_expand_mul(cur[:, k0:k0 + RMSNORM_K_CHUNK], gamma)
++                normed[:, k0:k0 + RMSNORM_K_CHUNK] = pl.cast(product, target_type=pl.BF16)
++        prev_normed[0] = gamma_tid
++    for layer in pl.range(layers):
++        next_hidden = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.FP32)
++        next_normed = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.BF16)
++        cur = _decode_layer(
++            cur, input_norm, wq, wk, wv, q_norm, k_norm, seq_lens, blocks, slots,
++            rope_cos, rope_sin, k_cache, v_cache, score, probability, pv, ffts, scratch_ready,
++            wo, w_gate, w_up, w_down, post_norm, next_hidden, normed, next_normed,
++            layer, pl.min(layer + 1, layers - 1), prev_out, prev_normed, 0, batch,
++        )
++        normed = next_normed
++    with pl.manual_scope():
++        with pl.spmd(XG_BLOCKS, name_hint="pipeline_decode_output", deps=[prev_out[0]]):
++            base = pl.tile.get_block_idx() * (HIDDEN // XG_BLOCKS)
++            for kb in pl.range(HIDDEN // RMSNORM_K_CHUNK // XG_BLOCKS):
++                k0 = base + kb * RMSNORM_K_CHUNK
++                out[:, k0:k0 + RMSNORM_K_CHUNK] = cur[:, k0:k0 + RMSNORM_K_CHUNK]
++    return out
++
++
++@pl.jit.host
++def decode_pipeline_host(
++    hidden: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
++    input_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    wq: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    wk: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    wv: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    q_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    k_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    seq_lens: pl.Tensor[[D.batch], pl.INT32],
++    blocks: pl.Tensor[[D.block_table_flat], pl.INT32],
++    slots: pl.Tensor[[D.batch], pl.INT32],
++    rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    k_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    v_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    wo: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    w_gate: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_up: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_down: pl.Tensor[[D.layer_inter_rows, HIDDEN], pl.BF16],
++    post_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    out: pl.Out[pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32]],
++) -> pl.Tensor:
++    return decode_pipeline(
++        hidden, input_norm, wq, wk, wv, q_norm, k_norm, seq_lens, blocks, slots,
++        rope_cos, rope_sin, k_cache, v_cache, wo, w_gate, w_up, w_down, post_norm, out,
++    )
+diff --git a/models/qwen3_14b/paged_attention_pypto.py b/models/qwen3_14b/paged_attention_pypto.py
+index 3dabe7ad..b7f6f5c0 100644
+--- a/models/qwen3_14b/paged_attention_pypto.py
++++ b/models/qwen3_14b/paged_attention_pypto.py
+@@ -51 +50,0 @@ ROPE_CORES = 32
+-ROPE_ITEMS_PER_CORE = (NUM_KV_HEADS * BATCH + ROPE_CORES - 1) // ROPE_CORES
+@@ -66 +64,0 @@ assert Q_HEAD_PAD == 16 and K_RED_ROWS == 8
+-assert ROPE_ITEMS_PER_CORE == 4
+@@ -114,0 +113,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
++    barrier = pl.create_tensor([1, 16], dtype=pl.INT32)
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="attention_barrier_init", deps=[scratch_ready_tid]) as barrier_ready:
++        barrier[:, :] = pl.full([1, 16], dtype=pl.INT32, value=0)
+@@ -127,0 +129 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
++            barrier_ready,
+@@ -130,0 +133 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
++        clusters = pl.tile.get_block_num()
+@@ -133 +136,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+-        # Run Phase 0 on the first 32 physical AIV lanes, then publish Q/K/V.
++        # Run Phase 0 on up to 32 available AIV lanes, then publish Q/K/V.
++        rope_lanes = pl.min(ROPE_CORES, clusters * 2)
++        rope_iterations = (NUM_KV_HEADS * active_batch + rope_lanes - 1) // rope_lanes
+@@ -136 +141 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+-            if rope_core < ROPE_CORES:
++            if rope_core < rope_lanes:
+@@ -147,2 +152,2 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+-                for it in pl.pipeline(ROPE_ITEMS_PER_CORE, stage=2):
+-                    g_idx = rope_core + it * ROPE_CORES
++                for it in pl.pipeline(rope_iterations, stage=2):
++                    g_idx = rope_core + it * rope_lanes
+@@ -264 +269,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+-        pl.system.syncall(core_type=pl.KernelType.MIX)
++        participants = pl.cast(clusters * 3, pl.INT32)
++        pl.system.syncall(core_type=pl.KernelType.MIX, mode=pl.SyncAllMode.SOFT,
++                          gm_workspace=barrier, used_cores=participants)
+diff --git a/models/qwen3_14b/pipeline_io.py b/models/qwen3_14b/pipeline_io.py
+new file mode 100644
+index 00000000..273cae16
+--- /dev/null
++++ b/models/qwen3_14b/pipeline_io.py
+@@ -0,0 +1,66 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Endpoint kernels for the pypto-serving Qwen pipeline executor."""
++
++import pypto.language as pl
++
++from constants import QWEN3_14B as M
++from rms_lm_head import rms_lm_head_fp32
++
++TOKENS = pl.dynamic("PIPELINE_TOKENS")
++HIDDEN = M.hidden
++VOCAB = M.vocab
++BATCH_PAD = M.batch_pad
++EMBED_K_TILE = 256
++EMBED_BLOCKS = 24
++
++
++@pl.jit
++def pipeline_embed(
++    token_ids: pl.Tensor[[TOKENS], pl.INT32],
++    weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
++    out: pl.Out[pl.Tensor[[TOKENS, HIDDEN], pl.BF16]],
++) -> pl.Tensor:
++    tokens = pl.tensor.dim(token_ids, 0)
++    for block in pl.spmd(EMBED_BLOCKS, name_hint="pipeline_embed"):
++        for work in pl.range(block, tokens * (HIDDEN // EMBED_K_TILE), EMBED_BLOCKS):
++            row = work // (HIDDEN // EMBED_K_TILE)
++            k0 = (work % (HIDDEN // EMBED_K_TILE)) * EMBED_K_TILE
++            token = pl.cast(pl.tensor.read(token_ids, [row]), pl.INDEX)
++            out[row:row + 1, k0:k0 + EMBED_K_TILE] = weight[token:token + 1, k0:k0 + EMBED_K_TILE]
++    return out
++
++
++@pl.jit.host
++def pipeline_embed_host(
++    token_ids: pl.Tensor[[TOKENS], pl.INT32],
++    weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
++    out: pl.Out[pl.Tensor[[TOKENS, HIDDEN], pl.BF16]],
++) -> pl.Tensor:
++    return pipeline_embed(token_ids, weight, out)
++
++
++@pl.jit
++def pipeline_head(
++    hidden: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
++    norm: pl.Tensor[[1, HIDDEN], pl.FP32],
++    weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
++    out: pl.Out[pl.Tensor[[1, VOCAB], pl.FP32]],
++) -> pl.Tensor:
++    return rms_lm_head_fp32(hidden, norm, weight, out, 0, 1)
++
++
++@pl.jit.host
++def pipeline_head_host(
++    hidden: pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32],
++    norm: pl.Tensor[[1, HIDDEN], pl.FP32],
++    weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
++    out: pl.Out[pl.Tensor[[1, VOCAB], pl.FP32]],
++) -> pl.Tensor:
++    return pipeline_head(hidden, norm, weight, out)
+diff --git a/models/qwen3_14b/prefill_fwd.py b/models/qwen3_14b/prefill_fwd.py
+index 41426676..a2070b33 100644
+--- a/models/qwen3_14b/prefill_fwd.py
++++ b/models/qwen3_14b/prefill_fwd.py
+@@ -271,3 +271,2 @@ def _attention_phase_window(
+-                qkpv_lane_iters = (
+-                    QKPV_PLAN_WORK_ITEMS - phase_core + attn_phase_blocks - 1
+-                ) // attn_phase_blocks
++                phase_lanes = pl.tile.get_block_num()
++                qkpv_lane_iters = (QKPV_PLAN_WORK_ITEMS - phase_core + phase_lanes - 1) // phase_lanes
+@@ -275 +274 @@ def _attention_phase_window(
+-                    qkpv_flat = phase_core + qkpv_it * attn_phase_blocks
++                    qkpv_flat = phase_core + qkpv_it * phase_lanes
+@@ -559 +557,0 @@ def _attention_phase_window_full_single_block(
+-    # Hard-syncall launch width: the run's cluster count (pypto-lib#1384).
+@@ -560,0 +559,3 @@ def _attention_phase_window_full_single_block(
++    barrier = pl.create_tensor([1, 16], dtype=pl.INT32)
++    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_barrier_init") as barrier_ready:
++        barrier[:, :] = pl.full([1, 16], dtype=pl.INT32, value=0)
+@@ -564 +565 @@ def _attention_phase_window_full_single_block(
+-        deps=[rope_ready_deps[0]],
++        deps=[rope_ready_deps[0], barrier_ready],
+@@ -568 +569,2 @@ def _attention_phase_window_full_single_block(
+-        for work_id in pl.range(phase_core, ATTN_PHASE_WORK_ITEMS, attn_phase_blocks):
++        phase_lanes = pl.tile.get_block_num()
++        for work_id in pl.range(phase_core, ATTN_PHASE_WORK_ITEMS, phase_lanes):
+@@ -639 +641,6 @@ def _attention_phase_window_full_single_block(
+-        pl.system.syncall(core_type=pl.KernelType.MIX)
++        pl.system.cacheinvalid()
++        pl.system.fence()
++        participants = pl.cast(phase_lanes * 3, pl.INT32)
++        pl.system.syncall(core_type=pl.KernelType.MIX, mode=pl.SyncAllMode.SOFT,
++                          gm_workspace=barrier, used_cores=participants)
++        pl.system.cacheinvalid()
+@@ -644 +651 @@ def _attention_phase_window_full_single_block(
+-            attn_phase_blocks,
++            phase_lanes,
+diff --git a/models/qwen3_14b/prefill_pipeline.py b/models/qwen3_14b/prefill_pipeline.py
+new file mode 100644
+index 00000000..2c766a3f
+--- /dev/null
++++ b/models/qwen3_14b/prefill_pipeline.py
+@@ -0,0 +1,115 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Single-request prefill stage composing the existing Qwen layer kernel."""
++
++import pypto.language as pl
++
++from config import QWEN3_14B_DIMS as D
++from prefill_fwd import (
++    BATCH_PAD, HIDDEN, KV_HIDDEN, HEAD_DIM, INTERMEDIATE, NUM_LAYERS,
++    MLP_M_TILE, K_CHUNK, PREFILL_TOKENS_DYN, prefill_layer,
++)
++
++
++@pl.jit(auto_scope=False)
++def prefill_pipeline(
++    hidden: pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16],
++    seq_lens: pl.Tensor[[D.batch], pl.INT32],
++    chunk_lens: pl.Tensor[[D.batch], pl.INT32],
++    chunk_offsets: pl.Tensor[[D.batch], pl.INT32],
++    input_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    wq: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    wk: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    wv: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    q_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    k_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    blocks: pl.Tensor[[D.block_table_flat], pl.INT32],
++    slots: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
++    k_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    v_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    wo: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    w_gate: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_up: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_down: pl.Tensor[[D.layer_inter_rows, HIDDEN], pl.BF16],
++    post_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    out: pl.Out[pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16]],
++) -> pl.Tensor:
++    layers = pl.tensor.dim(input_norm, 0)
++    tokens = pl.tensor.dim(hidden, 0)
++    kv_tail = pl.array.create(NUM_LAYERS * BATCH_PAD, pl.TASK_ID)
++    windows = (tokens + MLP_M_TILE - 1) // MLP_M_TILE
++    for window in pl.range(windows):
++        with pl.scope():
++            p0 = window * MLP_M_TILE
++            valid = pl.min(MLP_M_TILE, tokens - p0)
++            pair = pl.create_tensor([2 * MLP_M_TILE, HIDDEN], dtype=pl.BF16)
++            done = pl.create_tensor([NUM_LAYERS * BATCH_PAD, 8], dtype=pl.FP32)
++            for row in pl.parallel(0, valid, 1):
++                with pl.at(level=pl.Level.CORE_GROUP, name_hint="pipeline_prefill_input"):
++                    for kb in pl.range(HIDDEN // K_CHUNK):
++                        k0 = kb * K_CHUNK
++                        pair[row:row + 1, k0:k0 + K_CHUNK] = hidden[p0 + row:p0 + row + 1, k0:k0 + K_CHUNK]
++            for layer in pl.range(layers):
++                read_base = (layer % 2) * MLP_M_TILE
++                write_base = ((layer + 1) % 2) * MLP_M_TILE
++                with pl.scope():
++                    current = pair[read_base:read_base + MLP_M_TILE, :]
++                    following = pair[write_base:write_base + MLP_M_TILE, :]
++                    done_layer = done[layer * BATCH_PAD:(layer + 1) * BATCH_PAD, :]
++                    following = prefill_layer(
++                        current, seq_lens, chunk_lens, chunk_offsets, pl.cast(p0, pl.INDEX),
++                        pl.cast(MLP_M_TILE, pl.INDEX), input_norm, wq, wk, wv, q_norm, k_norm,
++                        rope_cos, rope_sin, blocks, slots, k_cache, v_cache, wo, post_norm,
++                        w_gate, w_up, w_down, following, done_layer, layer, kv_tail,
++                    )
++            fence_index = (layers - 1) * BATCH_PAD
++            fence = pl.tensor.read(done, [fence_index, 0])
++            pl.tensor.write(done, [fence_index, 0], fence)
++            final_base = (layers % 2) * MLP_M_TILE
++            for row in pl.parallel(0, valid, 1):
++                with pl.at(level=pl.Level.CORE_GROUP, name_hint="pipeline_prefill_output"):
++                    for kb in pl.range(HIDDEN // K_CHUNK):
++                        k0 = kb * K_CHUNK
++                        final_row = final_base + row
++                        tile = pair[final_row:final_row + 1, k0:k0 + K_CHUNK]
++                        out[p0 + row:p0 + row + 1, k0:k0 + K_CHUNK] = tile
++    return out
++
++
++@pl.jit.host
++def prefill_pipeline_host(
++    hidden: pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16],
++    seq_lens: pl.Tensor[[D.batch], pl.INT32],
++    chunk_lens: pl.Tensor[[D.batch], pl.INT32],
++    chunk_offsets: pl.Tensor[[D.batch], pl.INT32],
++    input_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    wq: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    wk: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    wv: pl.Tensor[[D.layer_hidden_rows, KV_HIDDEN], pl.BF16],
++    q_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    k_norm: pl.Tensor[[D.layer, HEAD_DIM], pl.FP32],
++    rope_cos: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    rope_sin: pl.Tensor[[D.rope_seq, HEAD_DIM], pl.FP32],
++    blocks: pl.Tensor[[D.block_table_flat], pl.INT32],
++    slots: pl.Tensor[[PREFILL_TOKENS_DYN], pl.INT32],
++    k_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    v_cache: pl.Tensor[[D.kv_cache_rows, HEAD_DIM], pl.BF16],
++    wo: pl.Tensor[[D.layer_hidden_rows, HIDDEN], pl.BF16],
++    w_gate: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_up: pl.Tensor[[D.layer_hidden_rows, INTERMEDIATE], pl.BF16],
++    w_down: pl.Tensor[[D.layer_inter_rows, HIDDEN], pl.BF16],
++    post_norm: pl.Tensor[[D.layer, HIDDEN], pl.FP32],
++    out: pl.Out[pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16]],
++) -> pl.Tensor:
++    return prefill_pipeline(
++        hidden, seq_lens, chunk_lens, chunk_offsets, input_norm, wq, wk, wv, q_norm, k_norm,
++        rope_cos, rope_sin, blocks, slots, k_cache, v_cache, wo, w_gate, w_up, w_down, post_norm, out,
++    )
+diff --git a/tests/contract/test_qwen3_14b_contract.py b/tests/contract/test_qwen3_14b_contract.py
+index 8b918c88..a1117495 100644
+--- a/tests/contract/test_qwen3_14b_contract.py
++++ b/tests/contract/test_qwen3_14b_contract.py
+@@ -276,0 +277,13 @@ def test_fused_attention_uses_standalone_rope_worker_count() -> None:
++def test_attention_cohorts_follow_the_runtime_device_width() -> None:
++    """A barrier cohort must fit the actual simulator or device, not a fixed 24 clusters."""
++    root = _REPO_ROOT / "models" / "qwen3_14b"
++    for filename in ("prefill_fwd.py", "paged_attention_pypto.py"):
++        tree = ast.parse((root / filename).read_text())
++        cohorts = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
++                   and ast.unparse(node.func) == "pl.spmd"
++                   and any(key.arg == "sync_start" and isinstance(key.value, ast.Constant)
++                           and key.value.value is True for key in node.keywords)]
++        assert cohorts, filename
++        assert all(ast.unparse(call.args[0]) == "pl.system.available_cluster_count()" for call in cohorts)
++
++
