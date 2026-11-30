@@ -1,30 +1,9 @@
-diff --git a/docs/models/qwen3_14b/index.md b/docs/models/qwen3_14b/index.md
-index 51408245..acbe44f6 100644
---- a/docs/models/qwen3_14b/index.md
-+++ b/docs/models/qwen3_14b/index.md
-@@ -153,0 +154,16 @@ produces the next token without a host round trip.
-+The pipeline-serving executor also consumes
-+[prefill_pipeline.py](../../../models/qwen3_14b/prefill_pipeline.py),
-+[decode_pipeline.py](../../../models/qwen3_14b/decode_pipeline.py), and
-+[pipeline_io.py](../../../models/qwen3_14b/pipeline_io.py). These entries compose
-+the existing layer operators over the supplied local weight rows. Prefill
-+returns every active token's BF16 activation; decode returns FP32 residuals so
-+separating two stages does not introduce a BF16 chunk boundary. Embedding and
-+the final head are separate endpoint kernels. Cross-node transport and token
-+sampling remain owned by pypto-serving.
-+
-+Native attention uses a zero-initialized shared-counter barrier with an explicit
-+AIC/AIV participant count. CPU execution requires a PTO-ISA implementation of
-+software `SYNCALL`; the older compatibility no-op permits reads before KV or
-+attention intermediate writes complete. The simulator also needs equal-byte
-+integer-to-floating-point tile views for generated scratch storage.
-+
 diff --git a/models/qwen3_14b/decode_pipeline.py b/models/qwen3_14b/decode_pipeline.py
 new file mode 100644
-index 00000000..9a95ed43
+index 00000000..9753ff0d
 --- /dev/null
 +++ b/models/qwen3_14b/decode_pipeline.py
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,112 @@
 +# Copyright (c) PyPTO Contributors.
 +# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
 +# CANN Open Software License Agreement Version 2.0 (the "License").
@@ -39,7 +18,7 @@ index 00000000..9a95ed43
 +
 +from config import QWEN3_14B_DIMS as D
 +from decode_fwd import (
-+    BATCH_PAD, HIDDEN, HEAD_DIM, KV_HIDDEN, INTERMEDIATE, RMSNORM_K_CHUNK, XG_BLOCKS,
++    BATCH_PAD, HIDDEN, HEAD_DIM, KV_HIDDEN, NUM_KV_HEADS, INTERMEDIATE, RMSNORM_K_CHUNK, XG_BLOCKS,
 +    PA_TRANSFER_ROWS, PA_STACK_TOKENS, PA_FFTS_WORKSPACE_ELEMENTS, _decode_layer,
 +)
 +
@@ -68,6 +47,7 @@ index 00000000..9a95ed43
 +    out: pl.Out[pl.Tensor[[BATCH_PAD, HIDDEN], pl.FP32]],
 +) -> pl.Tensor:
 +    layers = pl.tensor.dim(input_norm, 0)
++    layer_cache_rows = pl.tensor.dim(k_cache, 0) // NUM_KV_HEADS // layers
 +    batch = pl.cast(pl.tensor.dim(seq_lens, 0), pl.INT32)
 +    score = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
 +    probability = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
@@ -91,11 +71,13 @@ index 00000000..9a95ed43
 +    for layer in pl.range(layers):
 +        next_hidden = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.FP32)
 +        next_normed = pl.create_tensor([BATCH_PAD, HIDDEN], dtype=pl.BF16)
++        q_norm_row = pl.slice(q_norm, [1, HEAD_DIM], [layer, 0])
++        k_norm_row = pl.slice(k_norm, [1, HEAD_DIM], [layer, 0])
 +        cur = _decode_layer(
-+            cur, input_norm, wq, wk, wv, q_norm, k_norm, seq_lens, blocks, slots,
++            cur, input_norm, wq, wk, wv, q_norm_row, k_norm_row, seq_lens, blocks, slots,
 +            rope_cos, rope_sin, k_cache, v_cache, score, probability, pv, ffts, scratch_ready,
 +            wo, w_gate, w_up, w_down, post_norm, next_hidden, normed, next_normed,
-+            layer, pl.min(layer + 1, layers - 1), prev_out, prev_normed, 0, batch,
++            layer, pl.min(layer + 1, layers - 1), layer * layer_cache_rows, prev_out, prev_normed, batch,
 +        )
 +        normed = next_normed
 +    with pl.manual_scope():
@@ -135,39 +117,82 @@ index 00000000..9a95ed43
 +        rope_cos, rope_sin, k_cache, v_cache, wo, w_gate, w_up, w_down, post_norm, out,
 +    )
 diff --git a/models/qwen3_14b/paged_attention_pypto.py b/models/qwen3_14b/paged_attention_pypto.py
-index 3dabe7ad..b7f6f5c0 100644
+index 3dabe7ad..cfcb8486 100644
 --- a/models/qwen3_14b/paged_attention_pypto.py
 +++ b/models/qwen3_14b/paged_attention_pypto.py
-@@ -51 +50,0 @@ ROPE_CORES = 32
+@@ -48,7 +48,6 @@ Q_HEAD_PAD = M.q_head_pad
+ HEAD_DIM_INV = M.head_dim_inv
+ EPS = M.eps
+ ROPE_CORES = 32
 -ROPE_ITEMS_PER_CORE = (NUM_KV_HEADS * BATCH + ROPE_CORES - 1) // ROPE_CORES
-@@ -66 +64,0 @@ assert Q_HEAD_PAD == 16 and K_RED_ROWS == 8
+ K_RED_ROWS = 8
+
+ assert NUM_HEADS % NUM_KV_HEADS == 0
+@@ -63,7 +62,6 @@ assert (BATCH, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM) == (
+ )
+ assert GROUP == M.q_per_kv == M.q_head_batch
+ assert Q_HEAD_PAD == 16 and K_RED_ROWS == 8
 -assert ROPE_ITEMS_PER_CORE == 4
-@@ -114,0 +113,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+
+
+ @pl.jit.inline(auto_scope=False)
+@@ -112,8 +110,11 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+     q2d = pl.reshape(q_tnd_flat, [query_rows, HEAD_DIM])
+     cache_base = layer_cache_base_token_rows
+     out2d = pl.reshape(out, [query_rows, HEAD_DIM])
 +    barrier = pl.create_tensor([1, 16], dtype=pl.INT32)
 +    with pl.at(level=pl.Level.CORE_GROUP, name_hint="attention_barrier_init", deps=[scratch_ready_tid]) as barrier_ready:
 +        barrier[:, :] = pl.full([1, 16], dtype=pl.INT32, value=0)
-@@ -127,0 +129 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+     with pl.spmd(
+-        attn_blocks,
++        pl.system.available_cluster_count(),
+         name_hint="attn_swpipe_spmd",
+         sync_start=True,
+         allow_early_resolve=True,
+@@ -125,15 +126,19 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+             attn_out_seed_tid,
+             mlp_out_seed_tid,
+             scratch_ready_tid,
 +            barrier_ready,
-@@ -130,0 +133 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+         ],
+     ) as attn_tid:
+         core = pl.tile.get_block_idx()
 +        clusters = pl.tile.get_block_num()
-@@ -133 +136,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+         pl.system.set_ffts(ffts_workspace)
+
 -        # Run Phase 0 on the first 32 physical AIV lanes, then publish Q/K/V.
 +        # Run Phase 0 on up to 32 available AIV lanes, then publish Q/K/V.
 +        rope_lanes = pl.min(ROPE_CORES, clusters * 2)
 +        rope_iterations = (NUM_KV_HEADS * active_batch + rope_lanes - 1) // rope_lanes
-@@ -136 +141 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+         for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+             rope_core = core * 2 + aiv_id
 -            if rope_core < ROPE_CORES:
 +            if rope_core < rope_lanes:
-@@ -147,2 +152,2 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+                 q_red_pad = pl.full(
+                     [1, (Q_HEAD_PAD - GROUP) * HEAD_DIM],
+                     dtype=pl.FP32,
+@@ -144,8 +149,8 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+                     dtype=pl.FP32,
+                     value=0.0,
+                 )
 -                for it in pl.pipeline(ROPE_ITEMS_PER_CORE, stage=2):
 -                    g_idx = rope_core + it * ROPE_CORES
 +                for it in pl.pipeline(rope_iterations, stage=2):
 +                    g_idx = rope_core + it * rope_lanes
-@@ -264 +269,3 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+                     if g_idx < NUM_KV_HEADS * active_batch:
+                         kv_head = g_idx // active_batch
+                         batch_idx = g_idx - kv_head * active_batch
+@@ -261,7 +266,9 @@ def paged_attention_pypto_swpipe(  # noqa: PLR0913 -- fused Phase-0/attention AP
+         # Q/K/V.
+         pl.system.cacheinvalid()
+         pl.system.fence()
 -        pl.system.syncall(core_type=pl.KernelType.MIX)
 +        participants = pl.cast(clusters * 3, pl.INT32)
 +        pl.system.syncall(core_type=pl.KernelType.MIX, mode=pl.SyncAllMode.SOFT,
 +                          gm_workspace=barrier, used_cores=participants)
+         pl.system.cacheinvalid()
+
+         for task in pl.range(core, num_tasks, attn_blocks):
 diff --git a/models/qwen3_14b/pipeline_io.py b/models/qwen3_14b/pipeline_io.py
 new file mode 100644
 index 00000000..273cae16
@@ -241,32 +266,67 @@ index 00000000..273cae16
 +) -> pl.Tensor:
 +    return pipeline_head(hidden, norm, weight, out)
 diff --git a/models/qwen3_14b/prefill_fwd.py b/models/qwen3_14b/prefill_fwd.py
-index 41426676..a2070b33 100644
+index 41426676..1978309a 100644
 --- a/models/qwen3_14b/prefill_fwd.py
 +++ b/models/qwen3_14b/prefill_fwd.py
-@@ -271,3 +271,2 @@ def _attention_phase_window(
+@@ -207,7 +207,6 @@ def _attention_phase_window(
+     k_cache_bsnd = pl.reshape(k_cache, [cache_token_rows, KV_HIDDEN])
+     v_cache_bsnd = pl.reshape(v_cache, [cache_token_rows, KV_HIDDEN])
+     # Hard-syncall launch width: the run's cluster count (pypto-lib#1384).
+-    attn_phase_blocks = pl.system.available_cluster_count()
+     cur_mi_phase = pl.create_tensor([ATTN_PHASE_ACC_STAT_ROWS, 1], dtype=pl.FP32)
+     if finalize_tok > 0:
+         block_ctx_len = chunk_start + p0 + final_ti0 + finalize_tok
+@@ -262,17 +261,16 @@ def _attention_phase_window(
+                                 pl.write(qkpv_wcur, [0], pl.cast(plan_w + 1, pl.INT32))
+
+             with pl.spmd(
+-                attn_phase_blocks,
++                pl.system.available_cluster_count(),
+                 name_hint="qk_pv_partial_plan_spmd",
+                 deps=[rope_ready_deps[0]],
+                 sync_start=True,
+             ) as qkpv_tid:
+                 phase_core = pl.tile.get_block_idx()
 -                qkpv_lane_iters = (
 -                    QKPV_PLAN_WORK_ITEMS - phase_core + attn_phase_blocks - 1
 -                ) // attn_phase_blocks
 +                phase_lanes = pl.tile.get_block_num()
 +                qkpv_lane_iters = (QKPV_PLAN_WORK_ITEMS - phase_core + phase_lanes - 1) // phase_lanes
-@@ -275 +274 @@ def _attention_phase_window(
+                 for qkpv_it in pl.range(qkpv_lane_iters):
 -                    qkpv_flat = phase_core + qkpv_it * attn_phase_blocks
 +                    qkpv_flat = phase_core + qkpv_it * phase_lanes
-@@ -559 +557,0 @@ def _attention_phase_window_full_single_block(
+                     qkpv_item = pl.cast(pl.read(qkpv_order, [qkpv_flat]), pl.INDEX)
+                     si = qkpv_item // ATTN_PHASE_WORK_ITEMS
+                     work_id = qkpv_item - si * ATTN_PHASE_WORK_ITEMS
+@@ -556,16 +554,18 @@ def _attention_phase_window_full_single_block(
+     cache_token_rows = pl.tensor.dim(k_cache, 0) // NUM_KV_HEADS
+     k_cache_bsnd = pl.reshape(k_cache, [cache_token_rows, KV_HIDDEN])
+     v_cache_bsnd = pl.reshape(v_cache, [cache_token_rows, KV_HIDDEN])
 -    # Hard-syncall launch width: the run's cluster count (pypto-lib#1384).
-@@ -560,0 +559,3 @@ def _attention_phase_window_full_single_block(
+-    attn_phase_blocks = pl.system.available_cluster_count()
 +    barrier = pl.create_tensor([1, 16], dtype=pl.INT32)
 +    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_barrier_init") as barrier_ready:
 +        barrier[:, :] = pl.full([1, 16], dtype=pl.INT32, value=0)
-@@ -564 +565 @@ def _attention_phase_window_full_single_block(
+     with pl.spmd(
+-        attn_phase_blocks,
++        pl.system.available_cluster_count(),
+         name_hint="qk_pv_single_block_spmd",
 -        deps=[rope_ready_deps[0]],
 +        deps=[rope_ready_deps[0], barrier_ready],
-@@ -568 +569,2 @@ def _attention_phase_window_full_single_block(
+         sync_start=True,
+     ) as attn_tid:
+         phase_core = pl.tile.get_block_idx()
 -        for work_id in pl.range(phase_core, ATTN_PHASE_WORK_ITEMS, attn_phase_blocks):
 +        phase_lanes = pl.tile.get_block_num()
 +        for work_id in pl.range(phase_core, ATTN_PHASE_WORK_ITEMS, phase_lanes):
-@@ -639 +641,6 @@ def _attention_phase_window_full_single_block(
+             micro_id = work_id // ATTN_GI_BLOCKS
+             gi_block = work_id - micro_id * ATTN_GI_BLOCKS
+             gi = gi_block * ATTN_GI_GROUP
+@@ -636,12 +636,17 @@ def _attention_phase_window_full_single_block(
+                     pl.slice(cur_li0, [Q_HEAD_BATCH_PAD, 1], [0, 0]),
+                     [acc_li_row0, 0],
+                 )
 -        pl.system.syncall(core_type=pl.KernelType.MIX)
 +        pl.system.cacheinvalid()
 +        pl.system.fence()
@@ -274,9 +334,15 @@ index 41426676..a2070b33 100644
 +        pl.system.syncall(core_type=pl.KernelType.MIX, mode=pl.SyncAllMode.SOFT,
 +                          gm_workspace=barrier, used_cores=participants)
 +        pl.system.cacheinvalid()
-@@ -644 +651 @@ def _attention_phase_window_full_single_block(
+
+         for final_work_id in pl.range(
+             phase_core,
+             ATTN_PHASE_FINALIZE_WORK_ITEMS,
 -            attn_phase_blocks,
 +            phase_lanes,
+         ):
+             final_micro_id = final_work_id // (ATTN_TOK_GROUP * TOTAL_Q_GROUPS)
+             final_rem = final_work_id - final_micro_id * ATTN_TOK_GROUP * TOTAL_Q_GROUPS
 diff --git a/models/qwen3_14b/prefill_pipeline.py b/models/qwen3_14b/prefill_pipeline.py
 new file mode 100644
 index 00000000..2c766a3f
@@ -398,21 +464,3 @@ index 00000000..2c766a3f
 +        hidden, seq_lens, chunk_lens, chunk_offsets, input_norm, wq, wk, wv, q_norm, k_norm,
 +        rope_cos, rope_sin, blocks, slots, k_cache, v_cache, wo, w_gate, w_up, w_down, post_norm, out,
 +    )
-diff --git a/tests/contract/test_qwen3_14b_contract.py b/tests/contract/test_qwen3_14b_contract.py
-index 8b918c88..a1117495 100644
---- a/tests/contract/test_qwen3_14b_contract.py
-+++ b/tests/contract/test_qwen3_14b_contract.py
-@@ -276,0 +277,13 @@ def test_fused_attention_uses_standalone_rope_worker_count() -> None:
-+def test_attention_cohorts_follow_the_runtime_device_width() -> None:
-+    """A barrier cohort must fit the actual simulator or device, not a fixed 24 clusters."""
-+    root = _REPO_ROOT / "models" / "qwen3_14b"
-+    for filename in ("prefill_fwd.py", "paged_attention_pypto.py"):
-+        tree = ast.parse((root / filename).read_text())
-+        cohorts = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-+                   and ast.unparse(node.func) == "pl.spmd"
-+                   and any(key.arg == "sync_start" and isinstance(key.value, ast.Constant)
-+                           and key.value.value is True for key in node.keywords)]
-+        assert cohorts, filename
-+        assert all(ast.unparse(call.args[0]) == "pl.system.available_cluster_count()" for call in cohorts)
-+
-+

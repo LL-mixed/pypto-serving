@@ -11,6 +11,7 @@
 import asyncio
 import math
 import socket
+import sys
 import threading
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
@@ -189,7 +190,6 @@ def test_mooncake_preflight_requires_location_without_initializing(tmp_path, mon
 
 
 def test_pd_unmap_retries_after_provider_disconnect(monkeypatch):
-    from simpler import buffer_export
     from pypto_serving.pd import transfer
 
     engine, context, channel = Mock(), Mock(), Mock()
@@ -203,8 +203,11 @@ def test_pd_unmap_retries_after_provider_disconnect(monkeypatch):
     monkeypatch.setattr(transfer, "configure_ports", Mock())
     monkeypatch.setattr(transfer, "configure_profiler", Mock())
     monkeypatch.setattr(transfer, "DeviceContext", Mock(return_value=context))
-    monkeypatch.setattr(buffer_export, "BufferExport", SimpleNamespace)
-    monkeypatch.setattr(buffer_export, "BufferMapping", Mock(side_effect=[first, second]))
+    monkeypatch.setitem(sys.modules, "simpler.buffer_export", SimpleNamespace(
+        BufferExport=SimpleNamespace,
+        BufferImportError=RuntimeError,
+        BufferMapping=Mock(side_effect=[first, second]),
+    ))
     commands = [dict(operation="register", exported={"device_id": 0}, extent=64, name=name)
                 for name in ("kv", "state")] + [dict(operation=op) for op in ("release", "stop")]
     monkeypatch.setattr(transfer, "_receive", Mock(side_effect=[
